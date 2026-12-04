@@ -16,6 +16,7 @@ export interface GoogleOAuthState {
    * the callback from retrying more than once.
    */
   consented?: boolean;
+  expiresAt?: number;
 }
 
 function isCanonicalOrigin(value: string): boolean {
@@ -39,7 +40,8 @@ export function isSafeOAuthRedirect(value: string): boolean {
     value.length > 0 &&
     value.length <= MAX_REDIRECT_LENGTH &&
     value.startsWith("/") &&
-    !value.startsWith("//")
+    !value.startsWith("//") &&
+    !/[\\\t\r\n]/.test(value)
   );
 }
 
@@ -47,7 +49,8 @@ export function isValidGoogleOAuthState(state: GoogleOAuthState): boolean {
   return (
     NONCE_PATTERN.test(state.nonce) &&
     isCanonicalOrigin(state.origin) &&
-    isSafeOAuthRedirect(state.redirect)
+    isSafeOAuthRedirect(state.redirect) &&
+    (state.expiresAt === undefined || Number.isSafeInteger(state.expiresAt))
   );
 }
 
@@ -59,6 +62,9 @@ function serializeUnsignedState(state: GoogleOAuthState): string {
   });
   if (state.consented === true) {
     params.set("consented", "1");
+  }
+  if (state.expiresAt !== undefined) {
+    params.set("expires", String(state.expiresAt));
   }
   return params.toString();
 }
@@ -117,7 +123,14 @@ export async function verifyGoogleOAuthState(
   }
   const params = new URLSearchParams(serialized);
   const entries = [...params.entries()];
-  const allowed = ["nonce", "origin", "redirect", "signature", "consented"];
+  const allowed = [
+    "nonce",
+    "origin",
+    "redirect",
+    "signature",
+    "consented",
+    "expires",
+  ];
   const seen = new Set<string>();
   for (const [name] of entries) {
     if (!allowed.includes(name) || seen.has(name)) {
@@ -130,6 +143,7 @@ export async function verifyGoogleOAuthState(
   const redirect = params.get("redirect");
   const encodedSignature = params.get("signature");
   const consented = params.get("consented");
+  const expires = params.get("expires");
   if (
     nonce === null ||
     origin === null ||
@@ -139,10 +153,12 @@ export async function verifyGoogleOAuthState(
   ) {
     return null;
   }
-  const state: GoogleOAuthState =
-    consented === "1"
-      ? { nonce, origin, redirect, consented: true }
-      : { nonce, origin, redirect };
+  const state: GoogleOAuthState = { nonce, origin, redirect };
+  if (consented === "1") state.consented = true;
+  if (expires !== null) {
+    state.expiresAt = Number(expires);
+    if (state.expiresAt <= Date.now()) return null;
+  }
   if (!isValidGoogleOAuthState(state)) {
     return null;
   }

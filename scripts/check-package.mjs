@@ -48,7 +48,8 @@ const packOutput = execFileSync(
     },
   },
 );
-const [packResult] = JSON.parse(packOutput);
+const packed = JSON.parse(packOutput);
+const packResult = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 const packedFiles = new Set(packResult.files.map(({ path }) => path));
 
 for (const target of exportTargets) {

@@ -27,6 +27,9 @@ import {
   useState,
 } from "react";
 import type { ReactNode } from "react";
+import { SESSION_AUDIENCE } from "../component/oauthProfile.js";
+import type { OAuthProvider } from "../component/oauthProfile.js";
+export type { OAuthProvider } from "../component/oauthProfile.js";
 import {
   ANONYMOUS_CLAIM_PATTERN,
   isValidAnonymousClaim,
@@ -36,6 +39,8 @@ export interface GooglyAuthClientConfig {
   /** The Convex deployment's HTTP actions URL (e.g. VITE_CONVEX_SITE_URL). */
   convexSiteUrl: string;
   googleClientId: string;
+  /** Trust app-issued JWTs from this issuer in addition to legacy Google JWTs. */
+  sessionIssuer?: string;
   /**
    * Whether anonymous identities are enabled for this app. When false,
    * the anonymous-claim helpers return null and never set a cookie.
@@ -53,6 +58,7 @@ interface GoogleAuthContextValue {
   isAuthenticated: boolean;
   token: string | null;
   signIn: (redirectTo?: string) => void;
+  signInWith: (provider: OAuthProvider, redirectTo?: string) => void;
   signOut: () => void;
   refreshAuth: () => Promise<string | null>;
 }
@@ -87,6 +93,7 @@ export function safeRelativeUrl(value: string | undefined): string {
     value === undefined ||
     !value.startsWith("/") ||
     value.startsWith("//") ||
+    /[\\\t\r\n]/.test(value) ||
     value.length > 2_048
   ) {
     return "/";
@@ -143,6 +150,27 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
     }
   }
 
+  function validateAccessToken(token: string): boolean {
+    if (config.sessionIssuer === undefined) return validateGoogleJwt(token);
+    try {
+      const parts = token.split(".");
+      if (parts.length !== 3) return false;
+      const header = decodeJwtPart(parts[0]);
+      const payload = decodeJwtPart(parts[1]);
+      if (payload.iss !== config.sessionIssuer) return validateGoogleJwt(token);
+      return (
+        header.alg === "ES256" &&
+        payload.aud === SESSION_AUDIENCE &&
+        typeof payload.sub === "string" &&
+        payload.sub.length > 0 &&
+        typeof payload.exp === "number" &&
+        payload.exp * 1000 > Date.now() + 30_000
+      );
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Read the anonymous claim, minting and storing one if absent. Returns
    * null when anonymous identities are disabled for this app.
@@ -185,6 +213,12 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
             body: JSON.stringify({ sessionToken }),
           },
         );
+        if (localStorage.getItem(SESSION_KEY) !== sessionToken) {
+          const currentToken = localStorage.getItem(TOKEN_KEY);
+          return currentToken !== null && validateAccessToken(currentToken)
+            ? currentToken
+            : null;
+        }
         if (response.status === 401) {
           localStorage.removeItem(SESSION_KEY);
           localStorage.removeItem(TOKEN_KEY);
@@ -197,7 +231,7 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
           value !== null &&
           "idToken" in value &&
           typeof value.idToken === "string" &&
-          validateGoogleJwt(value.idToken)
+          validateAccessToken(value.idToken)
         ) {
           // The refresh route rotates the session token; store the
           // replacement or the retired one dies after its grace window.
@@ -225,6 +259,7 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
     isAuthenticated: false,
     token: null,
     signIn: () => undefined,
+    signInWith: () => undefined,
     signOut: () => undefined,
     refreshAuth: async () => null,
   });
@@ -232,13 +267,13 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
   function GoogleAuthProvider(props: { children: ReactNode }) {
     const [token, setToken] = useState<string | null>(() => {
       const stored = localStorage.getItem(TOKEN_KEY);
-      if (stored !== null && validateGoogleJwt(stored)) return stored;
+      if (stored !== null && validateAccessToken(stored)) return stored;
       if (stored !== null) localStorage.removeItem(TOKEN_KEY);
       return null;
     });
     const [isLoading, setIsLoading] = useState(() => {
       const stored = localStorage.getItem(TOKEN_KEY);
-      const hasValidToken = stored !== null && validateGoogleJwt(stored);
+      const hasValidToken = stored !== null && validateAccessToken(stored);
       return !hasValidToken && localStorage.getItem(SESSION_KEY) !== null;
     });
 
@@ -279,21 +314,29 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
       return refreshed;
     }, []);
 
-    const signIn = useCallback((redirectTo?: string) => {
-      const nonce = crypto.randomUUID();
-      sessionStorage.setItem(OAUTH_NONCE_KEY, nonce);
-      const startUrl = new URL(
-        `${authPathPrefix}google/start`,
-        `${convexSiteUrl}/`,
-      );
-      startUrl.searchParams.set("nonce", nonce);
-      startUrl.searchParams.set("origin", window.location.origin);
-      startUrl.searchParams.set(
-        "redirect",
-        safeRelativeUrl(redirectTo ?? currentRelativeUrl()),
-      );
-      window.location.assign(startUrl.toString());
-    }, []);
+    const signInWith = useCallback(
+      (provider: OAuthProvider, redirectTo?: string) => {
+        const nonce = crypto.randomUUID();
+        sessionStorage.setItem(OAUTH_NONCE_KEY, nonce);
+        const startUrl = new URL(
+          `${authPathPrefix}${provider}/start`,
+          `${convexSiteUrl}/`,
+        );
+        startUrl.searchParams.set("nonce", nonce);
+        startUrl.searchParams.set("origin", window.location.origin);
+        startUrl.searchParams.set(
+          "redirect",
+          safeRelativeUrl(redirectTo ?? currentRelativeUrl()),
+        );
+        window.location.assign(startUrl.toString());
+      },
+      [],
+    );
+
+    const signIn = useCallback(
+      (redirectTo?: string) => signInWith("google", redirectTo),
+      [signInWith],
+    );
 
     const signOut = useCallback(() => {
       const sessionToken = localStorage.getItem(SESSION_KEY);
@@ -316,10 +359,11 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
         isAuthenticated: token !== null,
         token,
         signIn,
+        signInWith,
         signOut,
         refreshAuth,
       }),
-      [isLoading, refreshAuth, signIn, signOut, token],
+      [isLoading, refreshAuth, signIn, signInWith, signOut, token],
     );
     return (
       <GoogleAuthContext.Provider value={value}>
@@ -342,7 +386,7 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
         const current = tokenRef.current;
         if (
           current !== null &&
-          validateGoogleJwt(current) &&
+          validateAccessToken(current) &&
           !forceRefreshToken
         ) {
           return current;
@@ -350,7 +394,7 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
         const refreshed = await refreshAuth();
         if (refreshed !== null) return refreshed;
         const fallback = tokenRef.current;
-        return fallback !== null && validateGoogleJwt(fallback)
+        return fallback !== null && validateAccessToken(fallback)
           ? fallback
           : null;
       },
@@ -398,12 +442,14 @@ export function createGooglyAuthClient(config: GooglyAuthClientConfig) {
     if (oauthError !== null) {
       return { redirect, error: oauthError };
     }
-    if (token === null || !validateGoogleJwt(token)) {
-      return { redirect: "/", error: "Google ID token failed validation" };
+    if (token === null || !validateAccessToken(token)) {
+      return { redirect: "/", error: "Sign-in token failed validation" };
     }
     localStorage.setItem(TOKEN_KEY, token);
     if (sessionToken !== null) {
       localStorage.setItem(SESSION_KEY, sessionToken);
+    } else {
+      localStorage.removeItem(SESSION_KEY);
     }
     return { redirect, error: null };
   }

@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { oauthProfile } from "./oauthProfile.js";
 
 export default defineSchema({
   // One row per identity. Apps store `identityId` (as a string) on their own
@@ -27,6 +28,27 @@ export default defineSchema({
     .index("by_googleSubject", ["googleSubject"])
     .index("by_identityId", ["identityId"]),
 
+  providerCredentials: defineTable({
+    identityId: v.id("identities"),
+    providerSubject: v.string(),
+  })
+    .index("by_providerSubject", ["providerSubject"])
+    .index("by_identityId_and_providerSubject", [
+      "identityId",
+      "providerSubject",
+    ]),
+
+  // A row per provider credential preserves collisions for the same email.
+  // An absent email records a provider check that did not verify an address.
+  verifiedEmails: defineTable({
+    credential: v.string(),
+    identityId: v.id("identities"),
+    email: v.optional(v.string()),
+    observedAt: v.number(),
+  })
+    .index("by_credential", ["credential"])
+    .index("by_email_and_identityId", ["email", "identityId"]),
+
   anonymousCredentials: defineTable({
     identityId: v.id("identities"),
     // SHA-256 of the client-held claim; the plaintext is never stored.
@@ -40,8 +62,9 @@ export default defineSchema({
   // tokens through the refresh route.
   authSessions: defineTable({
     sessionToken: v.string(),
-    refreshToken: v.string(),
-    googleSubject: v.string(),
+    refreshToken: v.optional(v.string()),
+    googleSubject: v.optional(v.string()),
+    profile: v.optional(oauthProfile),
     createdAt: v.number(),
     expiresAt: v.number(),
     lastUsedAt: v.number(),

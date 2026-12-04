@@ -1,8 +1,10 @@
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server.js";
 import type { MutationCtx, QueryCtx } from "./_generated/server.js";
 import type { Doc, Id } from "./_generated/dataModel.js";
 import { api } from "./_generated/api.js";
+import { oauthProfile } from "./oauthProfile.js";
 import {
   DEFAULT_SESSION_ABSOLUTE_TTL_MS,
   isSessionExpired,
@@ -32,8 +34,8 @@ async function anonymousCredentialByClaimHash(
 }
 
 /**
- * An anonymous credential may only authorize (or be claimed by a Google
- * sign-in) while its identity has no Google credential and has not been
+ * An anonymous credential may only authorize or upgrade while its
+ * identity has no provider credential and has not been
  * merged away. Without this guard, anyone who learned another user's claim
  * could keep using it as a permanent password-less way into the upgraded
  * account — the bug class this component exists to prevent.
@@ -46,7 +48,15 @@ async function isClaimable(
   if (identity === null || identity.mergedIntoId !== undefined) {
     return false;
   }
-  return (await googleCredentialForIdentity(ctx, credential.identityId)) === null;
+  return (
+    (await googleCredentialForIdentity(ctx, credential.identityId)) === null &&
+    (await ctx.db
+      .query("providerCredentials")
+      .withIndex("by_identityId_and_providerSubject", (q) =>
+        q.eq("identityId", credential.identityId),
+      )
+      .first()) === null
+  );
 }
 
 /** Delete an anonymous credential that must never authorize again. */
@@ -57,31 +67,179 @@ async function retireAnonymousCredential(
   await ctx.db.delete("anonymousCredentials", credential._id);
 }
 
+async function providerIdentity(
+  ctx: QueryCtx,
+  googleSubject: string | undefined,
+  providerSubject: string | undefined,
+): Promise<Id<"identities"> | null> {
+  if (googleSubject !== undefined) {
+    const google = await ctx.db
+      .query("googleCredentials")
+      .withIndex("by_googleSubject", (q) =>
+        q.eq("googleSubject", googleSubject),
+      )
+      .unique();
+    return google?.identityId ?? null;
+  }
+  if (providerSubject !== undefined) {
+    const credential = await ctx.db
+      .query("providerCredentials")
+      .withIndex("by_providerSubject", (q) =>
+        q.eq("providerSubject", providerSubject),
+      )
+      .unique();
+    return credential?.identityId ?? null;
+  }
+  return null;
+}
+
+const verifiedEmailObservation = v.object({
+  email: v.union(v.string(), v.null()),
+  observedAt: v.number(),
+});
+
+function normalizeVerifiedEmail(value: string | null): string | undefined {
+  const email = value?.trim().toLowerCase();
+  return email && email.length <= 254 && /^[^@\s]+@[^@\s]+$/.test(email)
+    ? email
+    : undefined;
+}
+
+async function verifiedEmailIdentity(
+  ctx: QueryCtx,
+  email: string,
+): Promise<Id<"identities"> | null> {
+  const first = await ctx.db
+    .query("verifiedEmails")
+    .withIndex("by_email_and_identityId", (q) => q.eq("email", email))
+    .first();
+  if (first === null) return null;
+
+  const conflict = await ctx.db
+    .query("verifiedEmails")
+    .withIndex("by_email_and_identityId", (q) =>
+      q.eq("email", email).gt("identityId", first.identityId),
+    )
+    .first();
+  return conflict === null ? first.identityId : null;
+}
+
+async function recordEmail(
+  ctx: MutationCtx,
+  credential: string,
+  identityId: Id<"identities">,
+  email: string | undefined,
+  observedAt: number,
+) {
+  const existing = await ctx.db
+    .query("verifiedEmails")
+    .withIndex("by_credential", (q) => q.eq("credential", credential))
+    .unique();
+  if (existing === null) {
+    await ctx.db.insert("verifiedEmails", {
+      credential,
+      identityId,
+      email,
+      observedAt,
+    });
+  } else if (existing.observedAt < observedAt) {
+    await ctx.db.patch("verifiedEmails", existing._id, { email, observedAt });
+  }
+}
+
+export const recordProviderEmail = mutation({
+  args: {
+    googleSubject: v.optional(v.string()),
+    providerSubject: v.optional(v.string()),
+    observation: verifiedEmailObservation,
+  },
+  returns: v.boolean(),
+  handler: async (ctx, { googleSubject, providerSubject, observation }) => {
+    const credential = googleSubject ?? providerSubject;
+    if (credential === undefined) return false;
+    const identityId = await providerIdentity(
+      ctx,
+      googleSubject,
+      providerSubject,
+    );
+    if (identityId === null) return false;
+    await recordEmail(
+      ctx,
+      credential,
+      identityId,
+      normalizeVerifiedEmail(observation.email),
+      observation.observedAt,
+    );
+    return true;
+  },
+});
+
+async function hasProviderCredential(
+  ctx: QueryCtx,
+  identityId: Id<"identities">,
+  providerSubject: string | undefined,
+): Promise<boolean> {
+  if (providerSubject === undefined) {
+    return (await googleCredentialForIdentity(ctx, identityId)) !== null;
+  }
+  const prefix = providerSubject.slice(0, providerSubject.indexOf("|") + 1);
+  const credential = await ctx.db
+    .query("providerCredentials")
+    .withIndex("by_identityId_and_providerSubject", (q) =>
+      q.eq("identityId", identityId).gte("providerSubject", prefix),
+    )
+    .first();
+  return credential?.providerSubject.startsWith(prefix) === true;
+}
+
+export const googleEmailSeedPage = query({
+  args: { paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { paginationOpts }) => {
+    const { page, ...pagination } = await ctx.db
+      .query("googleCredentials")
+      .paginate(paginationOpts);
+    return {
+      ...pagination,
+      page: await Promise.all(
+        page.map(async ({ googleSubject }) => {
+          const email = await ctx.db
+            .query("verifiedEmails")
+            .withIndex("by_credential", (q) =>
+              q.eq("credential", googleSubject),
+            )
+            .unique();
+          return {
+            googleSubject,
+            status:
+              email === null
+                ? ("unchecked" as const)
+                : email.email === undefined
+                  ? ("unverified" as const)
+                  : ("seeded" as const),
+          };
+        }),
+      ),
+    };
+  },
+});
+
 export const resolve = query({
   args: {
     googleSubject: v.optional(v.string()),
+    providerSubject: v.optional(v.string()),
     claimHash: v.optional(v.string()),
   },
   returns: v.union(v.id("identities"), v.null()),
   handler: async (ctx, args) => {
-    const { googleSubject, claimHash } = args;
-    if (googleSubject !== undefined) {
-      const credential = await ctx.db
-        .query("googleCredentials")
-        .withIndex("by_googleSubject", (q) =>
-          q.eq("googleSubject", googleSubject),
-        )
-        .unique();
-      return credential?.identityId ?? null;
+    const { googleSubject, providerSubject, claimHash } = args;
+    if (googleSubject !== undefined || providerSubject !== undefined) {
+      return await providerIdentity(ctx, googleSubject, providerSubject);
     }
-    if (claimHash === undefined) {
-      return null;
-    }
+    if (claimHash === undefined) return null;
     const credential = await anonymousCredentialByClaimHash(ctx, claimHash);
-    if (credential === null || !(await isClaimable(ctx, credential))) {
-      return null;
-    }
-    return credential.identityId;
+    return credential !== null && (await isClaimable(ctx, credential))
+      ? credential.identityId
+      : null;
   },
 });
 
@@ -92,33 +250,25 @@ const ensureResultValidator = v.object({
   mergedFromId: v.union(v.id("identities"), v.null()),
 });
 
-/**
- * Find-or-create the caller's identity, handling every transition between
- * anonymous and Google-backed:
- *
- * - unauthenticated + claim: find or create an anonymous identity.
- * - Google + no claimable claim: find or create a Google identity.
- * - Google (new) + claimable claim: upgrade the anonymous identity in place.
- *   The identity id is preserved, so app data keyed by it needs no migration.
- *   The claim credential is deleted — it must never authorize again.
- * - Google (existing) + claimable claim: absorb the anonymous identity into
- *   the Google one. The claim credential is deleted and the anonymous
- *   identity is marked merged; `mergedFromId` tells the app to reconcile its
- *   own data (move or alias rows keyed by the absorbed id).
- */
+/** Preserve established credentials and retire anonymous claims on upgrade. */
 export const ensure = mutation({
   args: {
     googleSubject: v.optional(v.string()),
+    providerSubject: v.optional(v.string()),
     claimHash: v.optional(v.string()),
+    verifiedEmail: v.optional(verifiedEmailObservation),
+    matchVerifiedEmail: v.optional(v.boolean()),
     now: v.number(),
   },
   returns: ensureResultValidator,
   handler: async (ctx, args) => {
-    const { googleSubject, claimHash, now } = args;
+    const { googleSubject, providerSubject, claimHash, verifiedEmail, now } =
+      args;
+    const credentialKey = googleSubject ?? providerSubject;
 
-    if (googleSubject === undefined) {
+    if (credentialKey === undefined) {
       if (claimHash === undefined) {
-        throw new Error("Either googleSubject or claimHash is required");
+        throw new Error("A provider credential or anonymous claim is required");
       }
       const credential = await anonymousCredentialByClaimHash(ctx, claimHash);
       if (credential !== null) {
@@ -147,87 +297,106 @@ export const ensure = mutation({
       return { identityId, created: true, upgraded: false, mergedFromId: null };
     }
 
-    const googleCredential = await ctx.db
-      .query("googleCredentials")
-      .withIndex("by_googleSubject", (q) =>
-        q.eq("googleSubject", googleSubject),
-      )
-      .unique();
+    const existingIdentityId = await providerIdentity(
+      ctx,
+      googleSubject,
+      providerSubject,
+    );
+    const email = normalizeVerifiedEmail(verifiedEmail?.email ?? null);
+    const candidateIdentityId =
+      existingIdentityId === null &&
+      args.matchVerifiedEmail &&
+      email !== undefined
+        ? await verifiedEmailIdentity(ctx, email)
+        : null;
+    const matchedIdentityId =
+      candidateIdentityId !== null &&
+      !(await hasProviderCredential(ctx, candidateIdentityId, providerSubject))
+        ? candidateIdentityId
+        : null;
+    const establishedIdentityId = existingIdentityId ?? matchedIdentityId;
     const claimCredential =
       claimHash === undefined
         ? null
         : await anonymousCredentialByClaimHash(ctx, claimHash);
     const claimableCredential =
       claimCredential !== null &&
-      claimCredential.identityId !== googleCredential?.identityId &&
+      claimCredential.identityId !== establishedIdentityId &&
       (await isClaimable(ctx, claimCredential))
         ? claimCredential
         : null;
 
-    if (googleCredential !== null) {
-      await ctx.db.patch("identities", googleCredential.identityId, {
-        lastSeenAt: now,
-      });
-      if (claimableCredential === null) {
-        return {
-          identityId: googleCredential.identityId,
-          created: false,
-          upgraded: false,
-          mergedFromId: null,
-        };
-      }
-      await retireAnonymousCredential(ctx, claimableCredential);
-      await ctx.db.patch("identities", claimableCredential.identityId, {
-        mergedIntoId: googleCredential.identityId,
-      });
-      return {
-        identityId: googleCredential.identityId,
-        created: false,
-        upgraded: false,
-        mergedFromId: claimableCredential.identityId,
-      };
+    const created =
+      establishedIdentityId === null && claimableCredential === null;
+    const identityId =
+      establishedIdentityId ??
+      claimableCredential?.identityId ??
+      (await ctx.db.insert("identities", { createdAt: now, lastSeenAt: now }));
+    if (!created) {
+      await ctx.db.patch("identities", identityId, { lastSeenAt: now });
     }
-
     if (claimableCredential !== null) {
-      // In-place upgrade: retiring the claim is what revokes the old
-      // credential; leaving it in place would keep it valid as a second,
-      // password-less way into the Google-backed identity.
       await retireAnonymousCredential(ctx, claimableCredential);
-      await ctx.db.insert("googleCredentials", {
-        identityId: claimableCredential.identityId,
-        googleSubject,
-      });
-      await ctx.db.patch("identities", claimableCredential.identityId, {
-        lastSeenAt: now,
-      });
-      return {
-        identityId: claimableCredential.identityId,
-        created: false,
-        upgraded: true,
-        mergedFromId: null,
-      };
+    }
+    if (existingIdentityId === null) {
+      if (googleSubject !== undefined) {
+        await ctx.db.insert("googleCredentials", { identityId, googleSubject });
+      } else {
+        await ctx.db.insert("providerCredentials", {
+          identityId,
+          providerSubject: credentialKey,
+        });
+      }
+    }
+    if (verifiedEmail !== undefined) {
+      await recordEmail(
+        ctx,
+        credentialKey,
+        identityId,
+        email,
+        verifiedEmail.observedAt,
+      );
     }
 
-    const identityId = await ctx.db.insert("identities", {
-      createdAt: now,
-      lastSeenAt: now,
-    });
-    await ctx.db.insert("googleCredentials", { identityId, googleSubject });
-    return { identityId, created: true, upgraded: false, mergedFromId: null };
+    const mergedFromId =
+      establishedIdentityId !== null
+        ? (claimableCredential?.identityId ?? null)
+        : null;
+    if (mergedFromId !== null) {
+      await ctx.db.patch("identities", mergedFromId, {
+        mergedIntoId: identityId,
+      });
+    }
+    return {
+      identityId,
+      created,
+      upgraded: establishedIdentityId === null && claimableCredential !== null,
+      mergedFromId,
+    };
   },
 });
 
 export const createSession = mutation({
   args: {
     sessionToken: v.string(),
-    refreshToken: v.string(),
-    googleSubject: v.string(),
+    refreshToken: v.optional(v.string()),
+    googleSubject: v.optional(v.string()),
+    profile: v.optional(oauthProfile),
     now: v.number(),
     absoluteTtlMs: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
+    if (
+      args.profile === undefined &&
+      (args.refreshToken === undefined || args.googleSubject === undefined)
+    ) {
+      throw new Error(
+        "A session requires an OAuth profile or Google refresh token",
+      );
+    }
     await ctx.db.insert("authSessions", {
+      profile: args.profile,
       sessionToken: args.sessionToken,
       refreshToken: args.refreshToken,
       googleSubject: args.googleSubject,
@@ -277,6 +446,12 @@ const activeSessionValidator = v.union(
   v.object({
     googleSubject: v.string(),
     refreshToken: v.string(),
+    profile: v.optional(v.null()),
+  }),
+  v.object({
+    profile: oauthProfile,
+    googleSubject: v.optional(v.null()),
+    refreshToken: v.optional(v.null()),
   }),
   v.null(),
 );
@@ -294,7 +469,17 @@ export const getActiveSession = query({
       args.sessionToken,
       args.now,
     );
-    if (session === null || isSessionExpired(session, args.now, args.idleTtlMs)) {
+    if (
+      session === null ||
+      isSessionExpired(session, args.now, args.idleTtlMs)
+    ) {
+      return null;
+    }
+    if (session.profile !== undefined) return { profile: session.profile };
+    if (
+      session.googleSubject === undefined ||
+      session.refreshToken === undefined
+    ) {
       return null;
     }
     return {
@@ -350,7 +535,10 @@ export const rotateSession = mutation({
 
 export const removeSession = mutation({
   args: { sessionToken: v.string(), now: v.number() },
-  returns: v.union(v.object({ refreshToken: v.string() }), v.null()),
+  returns: v.union(
+    v.object({ refreshToken: v.optional(v.string()) }),
+    v.null(),
+  ),
   handler: async (ctx, args) => {
     const session = await sessionByPresentedToken(
       ctx,
@@ -361,7 +549,9 @@ export const removeSession = mutation({
       return null;
     }
     await ctx.db.delete("authSessions", session._id);
-    return { refreshToken: session.refreshToken };
+    return session.refreshToken === undefined
+      ? {}
+      : { refreshToken: session.refreshToken };
   },
 });
 
@@ -385,7 +575,10 @@ export const latestRefreshTokenForSubject = query({
       .order("desc");
     let inspected = 0;
     for await (const session of sessions) {
-      if (!isSessionExpired(session, args.now, args.idleTtlMs)) {
+      if (
+        session.refreshToken !== undefined &&
+        !isSessionExpired(session, args.now, args.idleTtlMs)
+      ) {
         return { refreshToken: session.refreshToken };
       }
       inspected += 1;
