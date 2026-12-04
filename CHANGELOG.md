@@ -1,5 +1,13 @@
 # @clammet/convex-googly-auth
 
+## 1.1.0
+
+### Minor Changes
+
+- ac5a61f: Add app-owned sessions for Google, Discord, and Twitch, plus an
+  opt-in verified-email index and Google seeding mode. Existing Google
+  credentials, sessions, identity IDs, and anonymous upgrades continue to work.
+
 ## 1.0.3
 
 ### Patch Changes
