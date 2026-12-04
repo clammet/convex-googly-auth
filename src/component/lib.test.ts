@@ -375,3 +375,117 @@ describe("session lifetime", () => {
     expect(remaining[0].sessionToken).toBe("live");
   });
 });
+
+describe("verified-email rollout", () => {
+  const email = "case@example.com";
+  const googleSubject = "https://accounts.google.com|existing";
+
+  it("seeds an existing Google ID and matches only after opt-in", async () => {
+    const t = initConvexTest();
+    const google = await t.mutation(api.lib.ensure, {
+      googleSubject,
+      now: NOW,
+    });
+    const observation = { email: " Case@Example.com ", observedAt: NOW + 1 };
+    expect(
+      await t.mutation(api.lib.recordProviderEmail, {
+        googleSubject,
+        observation,
+      }),
+    ).toBe(true);
+    expect(
+      (
+        await t.query(api.lib.googleEmailSeedPage, {
+          paginationOpts: { cursor: null, numItems: 20 },
+        })
+      ).page,
+    ).toEqual([{ googleSubject, status: "seeded" }]);
+
+    const separate = await t.mutation(api.lib.ensure, {
+      providerSubject: "discord|123",
+      verifiedEmail: { email: null, observedAt: NOW + 2 },
+      matchVerifiedEmail: true,
+      now: NOW + 2,
+    });
+    expect(separate.identityId).not.toBe(google.identityId);
+
+    const claimHash = await claimHashOf("f".repeat(64));
+    const guest = await t.mutation(api.lib.ensure, { claimHash, now: NOW });
+    const matched = await t.mutation(api.lib.ensure, {
+      providerSubject: "twitch|456",
+      verifiedEmail: { email, observedAt: NOW + 3 },
+      matchVerifiedEmail: true,
+      claimHash,
+      now: NOW + 3,
+    });
+    expect(matched.identityId).toBe(google.identityId);
+    expect(matched.mergedFromId).toBe(guest.identityId);
+    expect(await t.query(api.lib.resolve, { claimHash })).toBeNull();
+    expect(
+      await t.query(api.lib.resolve, { providerSubject: "twitch|456" }),
+    ).toBe(google.identityId);
+    expect(await t.query(api.lib.resolve, { googleSubject })).toBe(
+      google.identityId,
+    );
+  });
+
+  it("keeps ambiguous matches separate and does not move established credentials", async () => {
+    const t = initConvexTest();
+    const verifiedEmail = { email, observedAt: NOW };
+    const google = await t.mutation(api.lib.ensure, {
+      googleSubject,
+      verifiedEmail,
+      now: NOW,
+    });
+    const discord = await t.mutation(api.lib.ensure, {
+      providerSubject: "discord|123",
+      verifiedEmail,
+      now: NOW,
+    });
+    expect(discord.identityId).not.toBe(google.identityId);
+    const twitch = await t.mutation(api.lib.ensure, {
+      providerSubject: "twitch|456",
+      verifiedEmail,
+      matchVerifiedEmail: true,
+      now: NOW,
+    });
+    expect(twitch.identityId).not.toBe(google.identityId);
+    expect(twitch.identityId).not.toBe(discord.identityId);
+
+    const returning = await t.mutation(api.lib.ensure, {
+      providerSubject: "discord|123",
+      verifiedEmail: { email: "changed@example.com", observedAt: NOW + 1 },
+      matchVerifiedEmail: true,
+      now: NOW + 1,
+    });
+    expect(returning.identityId).toBe(discord.identityId);
+  });
+
+  it("drops outdated email claims without letting an older session restore them", async () => {
+    const t = initConvexTest();
+    const google = await t.mutation(api.lib.ensure, {
+      googleSubject,
+      now: NOW,
+    });
+    await t.mutation(api.lib.recordProviderEmail, {
+      googleSubject,
+      observation: { email, observedAt: NOW + 1 },
+    });
+    await t.mutation(api.lib.recordProviderEmail, {
+      googleSubject,
+      observation: { email: null, observedAt: NOW + 2 },
+    });
+    await t.mutation(api.lib.ensure, {
+      googleSubject,
+      verifiedEmail: { email, observedAt: NOW + 1 },
+      now: NOW + 3,
+    });
+    const discord = await t.mutation(api.lib.ensure, {
+      providerSubject: "discord|123",
+      verifiedEmail: { email, observedAt: NOW + 3 },
+      matchVerifiedEmail: true,
+      now: NOW + 3,
+    });
+    expect(discord.identityId).not.toBe(google.identityId);
+  });
+});

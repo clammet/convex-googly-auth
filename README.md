@@ -208,3 +208,40 @@ npm install --ignore-scripts   # prepare runs a build; skip on first install
 npm run build                  # or build:codegen with a configured deployment
 npm run check
 ```
+
+## App-owned OAuth sessions
+
+Apps can opt in to a common session and access token for Google, Discord, and
+Twitch. Configure a Convex custom JWT provider and pass its issuer as
+`sessionIssuer` to both `GooglyAuth` and `createGooglyAuthClient`. Use
+`SESSION_AUDIENCE` as the audience. Configure `registerRoutes` with a
+`mintAccessToken(ctx, profile)` callback that signs
+`oauthSessionClaims(profile)` in the app's backend. With Convex deployment
+signing, call `ctx.auth.signJwt` from an internal mutation and use ES256 and the
+deployment's `/.well-known/jwks.json`. Keep Google's existing provider in the
+Convex auth config while legacy Google sessions are active.
+
+Register `/auth/discord/callback` and `/auth/twitch/callback` on the Convex Site
+with the respective providers. Set `AUTH_DISCORD_ID` and `AUTH_DISCORD_SECRET`,
+or `AUTH_TWITCH_ID` and `AUTH_TWITCH_SECRET`, on the deployment. The React
+hook's `signInWith(provider, returnPath)` starts the flow and the existing
+`handleAuthCallback` finishes it. New app-owned sessions refresh using the
+component's session credential. Legacy Google sessions still refresh with
+Google.
+
+### Verified-email matching
+
+`verifiedEmailMatching` defaults to `"off"`. Use `"seed"` to record verified
+Google claims against existing Google identities before enabling matching. Call
+`seedGoogleEmails(ctx, cursor)` from an internal action, starting with
+`cursor: null`, to seed from live legacy Google sessions in batches. New Google
+sign-ins also seed the index. Use `"enabled"` to let a new provider credential
+reuse an identity with the same verified email and no credential for that
+provider. The component trims and lowercases addresses before comparison.
+Multiple identities claiming the address leave the new provider account
+separate. Established provider credentials keep their identity IDs.
+
+An unavailable legacy session or missing verified claim leaves the address out
+of the lookup. Ask those users to sign in with Google before switching
+providers. An email address from a profile, Calendar grant, or other
+client-provided data cannot seed the lookup.

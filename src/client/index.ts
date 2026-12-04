@@ -4,7 +4,7 @@
  * Auth and environment access happen here, in the app's own functions —
  * `ctx.auth` and `process.env` are not available inside the component. The
  * component only stores credentials (Google subjects, anonymous claim
- * hashes, refresh-token sessions) keyed to opaque identity ids; the app owns
+ * hashes, OAuth sessions) keyed to opaque identity ids; the app owns
  * its profile table and stores `identityId` on it.
  */
 import { httpActionGeneric } from "convex/server";
@@ -13,7 +13,6 @@ import type {
   GenericActionCtx,
   GenericDataModel,
   GenericMutationCtx,
-  GenericQueryCtx,
   HttpRouter,
   UserIdentity,
 } from "convex/server";
@@ -32,6 +31,19 @@ import {
   verifyGoogleOAuthState,
 } from "./googleOAuthState.js";
 import type { GoogleOAuthState } from "./googleOAuthState.js";
+import {
+  authorizationUrl,
+  exchangeProviderCode,
+  isRecord,
+  oidcClaims,
+  optionalString,
+  providerCredentials,
+} from "./oauthProviders.js";
+import { GOOGLE_ISSUER, SESSION_AUDIENCE } from "../component/oauthProfile.js";
+import type { OAuthProfile } from "../component/oauthProfile.js";
+
+export { oauthProfile, SESSION_AUDIENCE } from "../component/oauthProfile.js";
+export type { OAuthProfile } from "../component/oauthProfile.js";
 
 export {
   isValidAnonymousClaim,
@@ -40,16 +52,19 @@ export {
 };
 export type { ComponentApi };
 
-type QueryCtx = Pick<GenericQueryCtx<GenericDataModel>, "runQuery"> & {
-  auth: Auth;
-};
+type QueryCtx = Pick<GenericActionCtx<GenericDataModel>, "auth" | "runQuery">;
 type MutationCtx = Pick<
   GenericMutationCtx<GenericDataModel>,
   "runQuery" | "runMutation"
 > & { auth: Auth };
 type ActionCtx = GenericActionCtx<GenericDataModel>;
+type SessionCtx = Pick<ActionCtx, "runQuery" | "runMutation">;
 
 export interface GooglyAuthOptions {
+  /** Issuer of app-owned session JWTs. Also configure it in Convex auth.config.ts. */
+  sessionIssuer?: string;
+  /** Opt in to recording Google email during seeding, then to matching at sign-in. */
+  verifiedEmailMatching?: "off" | "seed" | "enabled";
   /**
    * Whether anonymous identities exist at all. When false, anonymous claims
    * are ignored server-side everywhere: `resolveIdentity` returns null for
@@ -93,6 +108,11 @@ export interface EnsureIdentityResult {
 }
 
 export interface RegisterRoutesOptions {
+  /**
+   * Enable app-owned sessions for Google, Discord and Twitch. The app supplies
+   * a signer for the JWT trusted by its Convex auth config.
+   */
+  mintAccessToken?: (ctx: ActionCtx, profile: OAuthProfile) => Promise<string>;
   /** Route prefix, default "/auth/" (routes: google/start, google/callback, refresh, sign-out). */
   pathPrefix?: string;
   /** Canonical web origin; its origin is always allowed. Default: process.env.SITE_URL. */
@@ -116,10 +136,6 @@ export interface RegisterRoutesOptions {
 }
 
 const encoder = new TextEncoder();
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 async function getSessionSigningKey(
   secret: string,
@@ -184,43 +200,73 @@ async function verifySessionToken(
   return valid ? sessionToken : null;
 }
 
-function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  try {
-    const parts = token.split(".");
-    if (parts.length !== 3) {
-      return null;
-    }
-    const decoded = base64UrlToBytes(parts[1]);
-    if (decoded === null) {
-      return null;
-    }
-    const value: unknown = JSON.parse(new TextDecoder().decode(decoded));
-    return isRecord(value) ? value : null;
-  } catch {
-    return null;
-  }
+function googleProfileFromToken(
+  token: string,
+  clientId: string,
+  verifiedEmailAt: number,
+  nonce?: string,
+): OAuthProfile | null {
+  const claims = oidcClaims(
+    token,
+    [GOOGLE_ISSUER, "accounts.google.com"],
+    clientId,
+    nonce,
+  );
+  if (claims === null) return null;
+  return {
+    provider: "google",
+    subject: claims.sub,
+    name: optionalString(claims.name),
+    picture: optionalString(claims.picture),
+    email:
+      claims.email_verified === true ? optionalString(claims.email) : undefined,
+    verifiedEmailAt,
+  };
 }
 
-function googleSubjectFromToken(
-  token: string,
-  googleClientId: string,
-  expectedNonce?: string,
-): string | null {
-  const payload = decodeJwtPayload(token);
-  if (
-    payload === null ||
-    payload.aud !== googleClientId ||
-    (payload.iss !== "https://accounts.google.com" &&
-      payload.iss !== "accounts.google.com") ||
-    typeof payload.exp !== "number" ||
-    payload.exp * 1000 <= Date.now() ||
-    typeof payload.sub !== "string" ||
-    payload.sub.length === 0 ||
-    (expectedNonce !== undefined && payload.nonce !== expectedNonce)
-  ) {
-    return null;
+export function oauthSessionClaims(profile: OAuthProfile) {
+  return {
+    aud: SESSION_AUDIENCE,
+    sub: `${profile.provider}|${profile.subject}`,
+    provider_email_checked_at: profile.verifiedEmailAt,
+    ...(profile.name === undefined ? {} : { name: profile.name }),
+    ...(profile.picture === undefined ? {} : { picture: profile.picture }),
+    ...(profile.email === undefined
+      ? {}
+      : { email: profile.email, email_verified: true }),
+  };
+}
+
+function googleCredentials(
+  options: Pick<RegisterRoutesOptions, "googleClientId" | "googleClientSecret">,
+) {
+  const clientId = options.googleClientId ?? process.env.AUTH_GOOGLE_ID;
+  const clientSecret =
+    options.googleClientSecret ?? process.env.AUTH_GOOGLE_SECRET;
+  if (!clientId || !clientSecret) {
+    throw new Error("AUTH_GOOGLE_ID and AUTH_GOOGLE_SECRET must be configured");
   }
-  return payload.sub;
+  return { clientId, clientSecret };
+}
+
+async function googleTokenExchange(
+  clientId: string,
+  clientSecret: string,
+  parameters: Record<string, string>,
+): Promise<Record<string, unknown> | null> {
+  const response = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    redirect: "error",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_id: clientId,
+      client_secret: clientSecret,
+      ...parameters,
+    }),
+  });
+  if (!response.ok) return null;
+  const value: unknown = await response.json();
+  return isRecord(value) ? value : null;
 }
 
 function authJson(
@@ -231,6 +277,7 @@ function authJson(
   return new Response(JSON.stringify(value), {
     status,
     headers: {
+      "cache-control": "no-store",
       "content-type": "application/json; charset=utf-8",
       ...headers,
     },
@@ -244,7 +291,11 @@ function normalizePathPrefix(prefix: string): string {
   return prefix.endsWith("/") ? prefix : `${prefix}/`;
 }
 
-function oauthCallbackUrl(requestUrl: string, pathPrefix: string): string {
+function oauthCallbackUrl(
+  requestUrl: string,
+  pathPrefix: string,
+  provider = "google",
+): string {
   const request = new URL(requestUrl);
   if (
     (request.protocol !== "http:" && request.protocol !== "https:") ||
@@ -253,7 +304,10 @@ function oauthCallbackUrl(requestUrl: string, pathPrefix: string): string {
   ) {
     throw new Error("Invalid OAuth request URL");
   }
-  return new URL(`${pathPrefix}google/callback`, request.origin).toString();
+  return new URL(
+    `${pathPrefix}${provider}/callback`,
+    request.origin,
+  ).toString();
 }
 
 export class GooglyAuth {
@@ -274,6 +328,24 @@ export class GooglyAuth {
     return this.options.sessionAbsoluteTtlMs ?? DEFAULT_SESSION_ABSOLUTE_TTL_MS;
   }
 
+  private identityCredential(identity: UserIdentity) {
+    if (
+      this.options.sessionIssuer === undefined ||
+      identity.issuer !== this.options.sessionIssuer
+    ) {
+      return { googleSubject: identity.tokenIdentifier };
+    }
+    if (identity.subject.startsWith("google|")) {
+      return {
+        googleSubject: `${GOOGLE_ISSUER}|${identity.subject.slice("google|".length)}`,
+      };
+    }
+    if (/^(discord|twitch)\|[0-9]+$/.test(identity.subject)) {
+      return { providerSubject: identity.subject };
+    }
+    throw new Error("Invalid OAuth session subject");
+  }
+
   /**
    * Resolve the caller to an identity id, or null when unauthenticated.
    * A verified Google identity always wins; the anonymous claim is only
@@ -287,7 +359,7 @@ export class GooglyAuth {
     const identity = await ctx.auth.getUserIdentity();
     if (identity !== null) {
       return await ctx.runQuery(this.component.lib.resolve, {
-        googleSubject: identity.tokenIdentifier,
+        ...this.identityCredential(identity),
       });
     }
     if (!this.anonymousEnabled) {
@@ -316,7 +388,11 @@ export class GooglyAuth {
       : null;
     if (identity === null) {
       if (!this.anonymousEnabled) {
-        throw new Error("Google sign-in required");
+        throw new Error(
+          this.options.sessionIssuer === undefined
+            ? "Google sign-in required"
+            : "Sign-in required",
+        );
       }
       if (claimHash === null) {
         throw new Error("A valid anonymous claim is required");
@@ -327,12 +403,119 @@ export class GooglyAuth {
       });
       return { ...result, identity: null };
     }
+    const credential = this.identityCredential(identity);
+    const mode = this.options.verifiedEmailMatching ?? "off";
+    const appObservation =
+      identity.issuer === this.options.sessionIssuer
+        ? identity.provider_email_checked_at
+        : undefined;
+    const observedAt =
+      typeof appObservation === "number"
+        ? appObservation
+        : this.options.sessionIssuer === undefined
+          ? Date.now()
+          : undefined;
+    const google =
+      credential.googleSubject?.startsWith(`${GOOGLE_ISSUER}|`) === true;
+    const now = Date.now();
+    const verifiedEmail =
+      observedAt !== undefined &&
+      observedAt >= now - 15 * 60 * 1000 &&
+      (mode === "enabled" || (mode === "seed" && google))
+        ? {
+            email:
+              identity.emailVerified === true ? (identity.email ?? null) : null,
+            observedAt,
+          }
+        : undefined;
     const result = await ctx.runMutation(this.component.lib.ensure, {
-      googleSubject: identity.tokenIdentifier,
+      ...credential,
       claimHash: claimHash ?? undefined,
-      now: Date.now(),
+      verifiedEmail,
+      matchVerifiedEmail: mode === "enabled",
+      now,
     });
     return { ...result, identity };
+  }
+
+  /**
+   * Seed one page of existing Google subjects using live legacy sessions.
+   * Invoke from an internal action. Only fresh claims from Google's token
+   * endpoint can create or update an email observation.
+   */
+  async seedGoogleEmails(ctx: SessionCtx, cursor: string | null) {
+    if (this.options.verifiedEmailMatching !== "seed") {
+      throw new Error("Google email backfill requires seed mode");
+    }
+    const { clientId, clientSecret } = googleCredentials({});
+    const { page, isDone, continueCursor } = await ctx.runQuery(
+      this.component.lib.googleEmailSeedPage,
+      { paginationOpts: { cursor, numItems: 20 } },
+    );
+    const counts = { seeded: 0, unverified: 0, unavailable: 0 };
+    for (const { googleSubject, status } of page) {
+      if (status === "seeded") {
+        counts.seeded++;
+        continue;
+      }
+      if (!googleSubject.startsWith(`${GOOGLE_ISSUER}|`)) {
+        counts.unavailable++;
+        continue;
+      }
+      const now = Date.now();
+      const legacy = await ctx.runQuery(
+        this.component.lib.latestRefreshTokenForSubject,
+        {
+          googleSubject: googleSubject.slice(GOOGLE_ISSUER.length + 1),
+          now,
+          idleTtlMs: this.sessionIdleTtlMs,
+        },
+      );
+      if (legacy === null) {
+        counts[status === "unverified" ? "unverified" : "unavailable"]++;
+        continue;
+      }
+      let profile: OAuthProfile | null = null;
+      try {
+        const tokens = await googleTokenExchange(clientId, clientSecret, {
+          refresh_token: legacy.refreshToken,
+          grant_type: "refresh_token",
+        });
+        if (typeof tokens?.id_token === "string") {
+          profile = googleProfileFromToken(tokens.id_token, clientId, now);
+        }
+      } catch {
+        // A later batch run or a fresh Google sign-in can seed this account.
+      }
+      if (
+        profile === null ||
+        `${GOOGLE_ISSUER}|${profile.subject}` !== googleSubject
+      ) {
+        counts.unavailable++;
+        continue;
+      }
+      await this.recordSignInEmail(ctx, profile);
+      counts[profile.email === undefined ? "unverified" : "seeded"]++;
+    }
+    return { ...counts, cursor: isDone ? null : continueCursor };
+  }
+
+  private async recordSignInEmail(
+    ctx: Pick<SessionCtx, "runMutation">,
+    profile: OAuthProfile,
+  ) {
+    const mode = this.options.verifiedEmailMatching;
+    const isGoogle = profile.provider === "google";
+    if (mode !== "enabled" && !(mode === "seed" && isGoogle)) return;
+    await ctx.runMutation(this.component.lib.recordProviderEmail, {
+      ...(isGoogle
+        ? { googleSubject: `${GOOGLE_ISSUER}|${profile.subject}` }
+        : { providerSubject: oauthSessionClaims(profile).sub }),
+      observation: {
+        email: profile.email ?? null,
+        observedAt: profile.verifiedEmailAt,
+      },
+    });
   }
 
   /** Delete sessions past their absolute deadline. Call from an app cron. */
@@ -361,21 +544,11 @@ export class GooglyAuth {
     const idleTtlMs = this.sessionIdleTtlMs;
     const absoluteTtlMs = this.sessionAbsoluteTtlMs;
 
-    const config = () => {
-      const googleClientId = opts.googleClientId ?? process.env.AUTH_GOOGLE_ID;
-      const googleClientSecret =
-        opts.googleClientSecret ?? process.env.AUTH_GOOGLE_SECRET;
-      if (!googleClientId || !googleClientSecret) {
-        throw new Error(
-          "AUTH_GOOGLE_ID and AUTH_GOOGLE_SECRET must be set (or passed to registerRoutes)",
-        );
-      }
-      return {
-        googleClientId,
-        googleClientSecret,
-        siteUrl: opts.siteUrl ?? process.env.SITE_URL,
-      };
-    };
+    const config = () => googleCredentials(opts);
+    const mintAccessToken = opts.mintAccessToken;
+    if (mintAccessToken !== undefined && !this.options.sessionIssuer) {
+      throw new Error("App-owned OAuth sessions require a sessionIssuer");
+    }
 
     const originAllowed = async (
       ctx: ActionCtx,
@@ -390,7 +563,7 @@ export class GooglyAuth {
       if (requested.origin !== origin || requested.origin === "null") {
         return false;
       }
-      const { siteUrl } = config();
+      const siteUrl = opts.siteUrl ?? process.env.SITE_URL;
       if (siteUrl !== undefined) {
         try {
           if (new URL(siteUrl).origin === requested.origin) {
@@ -452,7 +625,9 @@ export class GooglyAuth {
         await createGoogleOAuthState(googleClientSecret, namespace, state),
       );
       authorizationUrl.searchParams.set("nonce", state.nonce);
-      authorizationUrl.searchParams.set("access_type", "offline");
+      if (mintAccessToken === undefined) {
+        authorizationUrl.searchParams.set("access_type", "offline");
+      }
       authorizationUrl.searchParams.set("prompt", prompt);
       return new Response(null, {
         status: 302,
@@ -460,16 +635,159 @@ export class GooglyAuth {
       });
     };
 
+    const finishAppSignIn = async (
+      ctx: ActionCtx,
+      profile: OAuthProfile,
+      destination: URL,
+      state: string,
+    ): Promise<Response> => {
+      if (mintAccessToken === undefined)
+        throw new Error("App-owned sessions are disabled");
+      const { clientSecret } = config();
+      const sessionToken = crypto.randomUUID();
+      const token = await mintAccessToken(ctx, profile);
+      // Known subjects can be updated now. First-time users bootstrap with
+      // their browser's anonymous claim in ensureIdentity.
+      await this.recordSignInEmail(ctx, profile);
+      await ctx.runMutation(component.lib.createSession, {
+        sessionToken,
+        profile,
+        now: Date.now(),
+        absoluteTtlMs,
+      });
+      destination.hash = new URLSearchParams({
+        token,
+        session: await signSessionToken(
+          clientSecret,
+          namespace,
+          sessionToken,
+          oauthSessionClaims(profile).sub,
+        ),
+        state,
+      }).toString();
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: destination.toString(),
+          "Cache-Control": "no-store",
+        },
+      });
+    };
+
+    if (mintAccessToken !== undefined) {
+      for (const provider of ["discord", "twitch"] as const) {
+        const providerNamespace = `${namespace}-${provider}`;
+        http.route({
+          path: `${pathPrefix}${provider}/start`,
+          method: "GET",
+          handler: httpActionGeneric(async (ctx, request) => {
+            const credentials = providerCredentials(provider);
+            if (credentials === null)
+              return new Response("Sign-in provider unavailable", {
+                status: 503,
+              });
+            const url = new URL(request.url);
+            const state = {
+              nonce: url.searchParams.get("nonce") ?? "",
+              origin: url.searchParams.get("origin") ?? "",
+              redirect: url.searchParams.get("redirect") ?? "",
+              expiresAt: Date.now() + 10 * 60 * 1000,
+            };
+            if (
+              !isValidGoogleOAuthState(state) ||
+              !(await originAllowed(ctx, state.origin))
+            ) {
+              return new Response("Invalid OAuth request", { status: 400 });
+            }
+            const signedState = await createGoogleOAuthState(
+              credentials.clientSecret,
+              providerNamespace,
+              state,
+            );
+            const destination = authorizationUrl(
+              provider,
+              credentials.clientId,
+              oauthCallbackUrl(request.url, pathPrefix, provider),
+              signedState,
+              state.nonce,
+              this.options.verifiedEmailMatching === "enabled",
+            );
+            return new Response(null, {
+              status: 302,
+              headers: { Location: destination.toString() },
+            });
+          }),
+        });
+
+        http.route({
+          path: `${pathPrefix}${provider}/callback`,
+          method: "GET",
+          handler: httpActionGeneric(async (ctx, request) => {
+            const credentials = providerCredentials(provider);
+            if (credentials === null)
+              return new Response("Sign-in provider unavailable", {
+                status: 503,
+              });
+            const url = new URL(request.url);
+            const signedState = url.searchParams.get("state") ?? "";
+            const state = await verifyGoogleOAuthState(
+              credentials.clientSecret,
+              providerNamespace,
+              signedState,
+            );
+            if (state === null || !(await originAllowed(ctx, state.origin))) {
+              return new Response("Invalid or expired OAuth state", {
+                status: 400,
+              });
+            }
+            const destination = new URL("/auth/callback", state.origin);
+            const code = url.searchParams.get("code");
+            let profile: OAuthProfile | null = null;
+            if (code !== null && !url.searchParams.has("error")) {
+              try {
+                profile = await exchangeProviderCode(
+                  provider,
+                  credentials,
+                  code,
+                  oauthCallbackUrl(request.url, pathPrefix, provider),
+                  state.nonce,
+                );
+              } catch {
+                console.error(`${provider} sign-in exchange failed`);
+              }
+            }
+            if (profile !== null)
+              return await finishAppSignIn(
+                ctx,
+                profile,
+                destination,
+                signedState,
+              );
+            destination.hash = new URLSearchParams({
+              error: "sign_in_failed",
+              state: signedState,
+            }).toString();
+            return new Response(null, {
+              status: 302,
+              headers: { Location: destination.toString() },
+            });
+          }),
+        });
+      }
+    }
+
     http.route({
       path: `${pathPrefix}google/start`,
       method: "GET",
       handler: httpActionGeneric(async (ctx, request) => {
-        const { googleClientId, googleClientSecret } = config();
+        const { clientId: googleClientId, clientSecret: googleClientSecret } =
+          config();
         const url = new URL(request.url);
         const stateInput = {
           nonce: url.searchParams.get("nonce") ?? "",
           origin: url.searchParams.get("origin") ?? "",
           redirect: url.searchParams.get("redirect") ?? "",
+          expiresAt: Date.now() + 10 * 60 * 1000,
         };
         if (!isValidGoogleOAuthState(stateInput)) {
           return new Response("Invalid OAuth request", { status: 400 });
@@ -497,7 +815,8 @@ export class GooglyAuth {
       path: `${pathPrefix}google/callback`,
       method: "GET",
       handler: httpActionGeneric(async (ctx, request) => {
-        const { googleClientId, googleClientSecret } = config();
+        const { clientId: googleClientId, clientSecret: googleClientSecret } =
+          config();
         const url = new URL(request.url);
         const state = url.searchParams.get("state") ?? "";
         const verifiedState = await verifyGoogleOAuthState(
@@ -529,41 +848,36 @@ export class GooglyAuth {
         if (code === null) {
           return new Response("Missing authorization code", { status: 400 });
         }
-        const tokenResponse = await fetch(
-          "https://oauth2.googleapis.com/token",
+        const now = Date.now();
+        const tokenValue = await googleTokenExchange(
+          googleClientId,
+          googleClientSecret,
           {
-            method: "POST",
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({
-              code,
-              client_id: googleClientId,
-              client_secret: googleClientSecret,
-              redirect_uri: oauthCallbackUrl(request.url, pathPrefix),
-              grant_type: "authorization_code",
-            }),
+            code,
+            redirect_uri: oauthCallbackUrl(request.url, pathPrefix),
+            grant_type: "authorization_code",
           },
         );
-        if (!tokenResponse.ok) {
-          console.error("Google token exchange failed", tokenResponse.status);
-          return new Response("Authentication failed", { status: 502 });
-        }
-        const tokenValue: unknown = await tokenResponse.json();
-        if (!isRecord(tokenValue) || typeof tokenValue.id_token !== "string") {
+        if (typeof tokenValue?.id_token !== "string") {
           return new Response("Google did not return an ID token", {
             status: 502,
           });
         }
-        const googleSubject = googleSubjectFromToken(
+        const profile = googleProfileFromToken(
           tokenValue.id_token,
           googleClientId,
+          now,
           verifiedState.nonce,
         );
-        if (googleSubject === null) {
+        if (profile === null) {
           return new Response("Google returned an invalid ID token", {
             status: 502,
           });
         }
-        const now = Date.now();
+        if (mintAccessToken !== undefined) {
+          return await finishAppSignIn(ctx, profile, destination, state);
+        }
+        const googleSubject = profile.subject;
         let refreshToken =
           typeof tokenValue.refresh_token === "string"
             ? tokenValue.refresh_token
@@ -623,12 +937,13 @@ export class GooglyAuth {
       path: `${pathPrefix}refresh`,
       method: "POST",
       handler: httpActionGeneric(async (ctx, request) => {
-        const { googleClientId, googleClientSecret } = config();
+        const { clientId: googleClientId, clientSecret: googleClientSecret } =
+          config();
         const headers = await corsHeaders(ctx, request);
         if (headers === null) {
           return authJson({ error: "Origin not allowed" }, 403, {});
         }
-        const body: unknown = await request.json();
+        const body: unknown = await request.json().catch(() => null);
         if (!isRecord(body) || typeof body.sessionToken !== "string") {
           return authJson({ error: "Missing session token" }, 400, headers);
         }
@@ -643,49 +958,60 @@ export class GooglyAuth {
           now,
           idleTtlMs,
         });
+        if (session === null) {
+          return authJson({ error: "Invalid session" }, 401, headers);
+        }
+        const sessionSubject =
+          session.profile != null
+            ? oauthSessionClaims(session.profile).sub
+            : session.googleSubject;
         if (
-          session === null ||
           (await verifySessionToken(
             googleClientSecret,
             namespace,
             body.sessionToken,
-            session.googleSubject,
+            sessionSubject,
           )) === null
         ) {
           return authJson({ error: "Invalid session" }, 401, headers);
         }
-        const tokenResponse = await fetch(
-          "https://oauth2.googleapis.com/token",
-          {
-            method: "POST",
-            headers: { "content-type": "application/x-www-form-urlencoded" },
-            body: new URLSearchParams({
-              client_id: googleClientId,
-              client_secret: googleClientSecret,
+
+        let idToken: string;
+        if (session.profile != null) {
+          if (mintAccessToken === undefined) {
+            return authJson({ error: "Invalid session" }, 401, headers);
+          }
+          idToken = await mintAccessToken(ctx, session.profile);
+        } else {
+          const tokenValue = await googleTokenExchange(
+            googleClientId,
+            googleClientSecret,
+            {
               refresh_token: session.refreshToken,
               grant_type: "refresh_token",
-            }),
-          },
-        );
-        if (!tokenResponse.ok) {
-          await ctx.runMutation(component.lib.removeSession, {
-            sessionToken: unsignedToken,
-            now,
-          });
-          return authJson({ error: "Refresh failed" }, 401, headers);
-        }
-        const tokenValue: unknown = await tokenResponse.json();
-        if (
-          !isRecord(tokenValue) ||
-          typeof tokenValue.id_token !== "string" ||
-          googleSubjectFromToken(tokenValue.id_token, googleClientId) !==
-            session.googleSubject
-        ) {
-          return authJson(
-            { error: "Google returned an invalid ID token" },
-            502,
-            headers,
+            },
           );
+          if (typeof tokenValue?.id_token !== "string") {
+            await ctx.runMutation(component.lib.removeSession, {
+              sessionToken: unsignedToken,
+              now,
+            });
+            return authJson({ error: "Refresh failed" }, 401, headers);
+          }
+          const profile = googleProfileFromToken(
+            tokenValue.id_token,
+            googleClientId,
+            now,
+          );
+          if (profile?.subject !== session.googleSubject) {
+            return authJson(
+              { error: "Google returned an invalid ID token" },
+              502,
+              headers,
+            );
+          }
+          await this.recordSignInEmail(ctx, profile);
+          idToken = tokenValue.id_token;
         }
         // Rotate the session token on every refresh so an exfiltrated token
         // goes stale on the holder's next refresh instead of living out the
@@ -701,12 +1027,12 @@ export class GooglyAuth {
         }
         return authJson(
           {
-            idToken: tokenValue.id_token,
+            idToken,
             sessionToken: await signSessionToken(
               googleClientSecret,
               namespace,
               rotated.sessionToken,
-              session.googleSubject,
+              sessionSubject,
             ),
           },
           200,
@@ -719,13 +1045,12 @@ export class GooglyAuth {
       path: `${pathPrefix}sign-out`,
       method: "POST",
       handler: httpActionGeneric(async (ctx, request) => {
-        const { googleClientId, googleClientSecret } = config();
-        void googleClientId;
+        const { clientSecret: googleClientSecret } = config();
         const headers = await corsHeaders(ctx, request);
         if (headers === null) {
           return new Response(null, { status: 403 });
         }
-        const body: unknown = await request.json();
+        const body: unknown = await request.json().catch(() => null);
         if (!isRecord(body) || typeof body.sessionToken !== "string") {
           return new Response(null, { status: 204, headers });
         }
@@ -744,7 +1069,9 @@ export class GooglyAuth {
               googleClientSecret,
               namespace,
               body.sessionToken,
-              session.googleSubject,
+              session.profile != null
+                ? oauthSessionClaims(session.profile).sub
+                : session.googleSubject,
             )) !== null
           ) {
             const removed = await ctx.runMutation(component.lib.removeSession, {
@@ -753,7 +1080,7 @@ export class GooglyAuth {
             });
             if (
               opts.revokeRefreshTokenOnSignOut === true &&
-              removed !== null
+              removed?.refreshToken !== undefined
             ) {
               await fetch("https://oauth2.googleapis.com/revoke", {
                 method: "POST",
